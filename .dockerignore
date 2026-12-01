@@ -1,0 +1,14 @@
+.git
+.idea
+**/.vscode
+**/node_modules
+**/dist
+**/dist-ssr
+**/coverage
+**/.eslintcache
+**/*.tsbuildinfo
+**/*.log
+**/.DS_Store
+Dockerfile
+.dockerignore
+docker-compose*.yml
