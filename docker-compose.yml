@@ -1,0 +1,13 @@
+# Environnement de développement : Vite
+services:
+  app:
+    build:
+      context: .
+      target: dev
+    ports:
+      - "5173:5173"
+    volumes:
+      # Le code source de l'hôte est monté dans le container
+      - ./app:/app
+      # node_modules reste celui du container (binaires Linux), pas celui de l'hôte
+      - /app/node_modules
