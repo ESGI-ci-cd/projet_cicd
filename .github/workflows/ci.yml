@@ -1,0 +1,107 @@
+# CI du projet Vue : build puis tests (linters + tests unitaires).
+#
+# Déclenchement : push sur toute branche sauf main, develop et celles qui
+# commencent par "draft" (quelle que soit la casse).
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - main
+      - develop
+      # Les filtres GitHub sont sensibles à la casse : chaque lettre est donc
+      # listée dans les deux casses. "**" inclut aussi les "/" (ex. Draft/feature).
+      - "[dD][rR][aA][fF][tT]**"
+
+# Un nouveau push sur la même branche annule le run précédent encore en cours.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Doit correspondre à l'image du Dockerfile (node:24.23.0-alpine3.25) :
+  # le job build échoue si les deux divergent.
+  NODE_VERSION: 24.23.0
+
+defaults:
+  run:
+    working-directory: app
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Vérifier que la version de Node correspond au Dockerfile
+        working-directory: .
+        run: |
+          grep -Eq "^FROM node:${NODE_VERSION}-alpine" Dockerfile || {
+            echo "::error file=Dockerfile::L'image Node du Dockerfile ne correspond pas à NODE_VERSION=${NODE_VERSION}"
+            exit 1
+          }
+
+      - name: Installer Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Build (vérification des types + vite build)
+        run: npm run build
+
+      - name: Vérifier la présence de index.html
+        run: test -f dist/index.html || { echo "::error::dist/index.html absent après le build"; exit 1; }
+
+      - name: Publier l'artefact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: application
+          path: app/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Tests
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Installer Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Récupérer l'artefact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: application
+          path: app/dist/
+
+      - name: Linters (oxlint, ESLint, Prettier)
+        run: npm run check
+
+      - name: Tests unitaires (Vitest)
+        run: npm run test:unit -- --run

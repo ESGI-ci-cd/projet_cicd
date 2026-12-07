@@ -1,7 +1,9 @@
 # ---------------------------------------------------------------
 # base : Node + dépendances (partagé par tous les stages)
 # ---------------------------------------------------------------
-FROM node:24-alpine AS base
+# Version figée (Node 24 LTS "Krypton", npm 11.21.3, Alpine 3.25).
+# Doit rester alignée avec NODE_VERSION dans .github/workflows/ci.yml
+FROM node:24.23.0-alpine3.25 AS base
 
 WORKDIR /app
 RUN chown node:node /app
