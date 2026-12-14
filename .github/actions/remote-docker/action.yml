@@ -1,0 +1,61 @@
+# Fait pointer docker / docker compose vers le démon du serveur de déploiement
+# (via SSH), les connecte au registry GitHub et vérifie que le Traefik du
+# serveur est joignable. Partagé par deploy-recette.yml et deploy-production.yml.
+name: Docker distant
+description: Connecte Docker au serveur de déploiement via SSH et au registry ghcr.io
+
+inputs:
+  ssh-host:
+    description: Adresse du serveur
+    required: true
+  ssh-user:
+    description: Utilisateur SSH (membre du groupe docker)
+    required: true
+  ssh-private-key:
+    description: Clé privée SSH
+    required: true
+  registry-token:
+    description: Jeton avec le droit packages:read (GITHUB_TOKEN)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Charger la clé SSH
+      uses: webfactory/ssh-agent@v0.10.0
+      with:
+        ssh-private-key: ${{ inputs.ssh-private-key }}
+
+    # Empreinte récupérée à chaque run (pas de secret à maintenir) ; DOCKER_HOST
+    # vaut pour toutes les étapes suivantes du job.
+    - name: Pointer Docker vers le serveur
+      shell: bash
+      env:
+        SSH_HOST: ${{ inputs.ssh-host }}
+        SSH_USER: ${{ inputs.ssh-user }}
+      run: |
+        if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+          echo "::error::Secrets SSH_HOST ou SSH_USER vides ou absents (Settings → Secrets and variables → Actions)"
+          exit 1
+        fi
+        ssh-keyscan "$SSH_HOST" >> ~/.ssh/known_hosts
+        echo "DOCKER_HOST=ssh://$SSH_USER@$SSH_HOST" >> "$GITHUB_ENV"
+
+    # docker login passe par le démon distant (d'où l'ordre des étapes) ; les
+    # identifiants restent sur le runner et ne sont transmis qu'au moment du pull.
+    - name: Se connecter au registry GitHub
+      uses: docker/login-action@v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.registry-token }}
+
+    # Le reverse proxy est celui du serveur : rien n'est démarré ni modifié
+    # ici, on vérifie seulement que son réseau existe (lecture seule).
+    - name: Vérifier la présence du réseau web du Traefik du serveur
+      shell: bash
+      run: |
+        docker network inspect web > /dev/null || {
+          echo "::error::Réseau Docker « web » introuvable sur le serveur : le Traefik du serveur doit être démarré"
+          exit 1
+        }
