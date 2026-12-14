@@ -1,0 +1,43 @@
+# Déploiement (recette d'une branche ou production), sur le modèle de
+# docker-compose.yml (dev) : même service "app", mais avec l'image publiée sur
+# ghcr.io par la CI (stage "deploy" du Dockerfile : nginx + l'application
+# compilée) et exposé par le Traefik déjà en place sur le serveur au lieu d'un
+# port local. Rien n'est construit sur le serveur, et rien n'y est installé en
+# dehors de cette stack.
+#
+# Prérequis sur le serveur (fourni par le reverse proxy existant, pas par ce
+# projet) : un Traefik qui découvre les containers via Docker, branché sur le
+# réseau externe "web", avec un point d'entrée HTTPS par défaut et un
+# certresolver Let's Encrypt par défaut. Les labels ne déclarent donc que le
+# domaine et le port.
+#
+# Variables attendues :
+#   DEPLOY_NAME : nom du déploiement (ex. recette-feat-login, production)
+#   DEPLOY_HOST : nom d'hôte servi (ex. feat-login.recette.example.com)
+#   IMAGE_TAG   : tag de l'image à déployer (ex. sha-<commit> ou 1.2.0)
+#   IMAGE       : facultatif, autre image que ghcr.io/esgi-ci-cd/projet_cicd
+# L'application répond sur https://<DEPLOY_HOST>/.
+#
+#   DEPLOY_NAME=production DEPLOY_HOST=app.example.com IMAGE_TAG=1.2.0 \
+#     docker compose -f docker-compose.deploy.yml up -d
+#
+# Le nom du projet dépend de DEPLOY_NAME : chaque déploiement a sa propre stack
+# sur le serveur, sans remplacer celle des autres. Le router Traefik porte le
+# même nom (projet-cicd-<DEPLOY_NAME>), unique sur tout le serveur.
+name: projet-cicd-${DEPLOY_NAME:?DEPLOY_NAME est requis}
+
+services:
+  app:
+    image: ${IMAGE:-ghcr.io/esgi-ci-cd/projet_cicd}:${IMAGE_TAG:?IMAGE_TAG est requis}
+    restart: unless-stopped
+    networks:
+      - web
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.projet-cicd-${DEPLOY_NAME}.rule=Host(`${DEPLOY_HOST:?DEPLOY_HOST est requis}`)
+      - traefik.http.services.projet-cicd-${DEPLOY_NAME}.loadbalancer.server.port=80
+
+networks:
+  # Réseau du Traefik du serveur (existant, jamais créé ni supprimé ici)
+  web:
+    external: true

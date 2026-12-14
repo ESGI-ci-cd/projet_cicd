@@ -1,0 +1,82 @@
+# Déploiement en production d'une version publiée sur ghcr.io :
+#   https://<DEPLOY_URL de l'environnement production>/
+#
+# Déclenchement :
+#   - automatique : appelé par ci.yml après le job « Image Docker » d'un tag
+#     vX.Y.Z (l'image X.Y.Z vient d'être publiée, tests passés) ;
+#   - manuel (Actions → Deploy production → Run workflow) : redéploie la
+#     version indiquée, par exemple la précédente pour un retour arrière.
+#
+# Retour arrière automatique : si la nouvelle version ne démarre pas (healthcheck)
+# ou ne répond pas en HTTPS, la version qui tournait avant est redéployée et le
+# run échoue.
+name: Deploy production
+
+run-name: Déploiement de la version ${{ inputs.version }} en production
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version à déployer (tag de l'image, ex. 1.2.0)
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version à déployer (tag de l'image, ex. 1.2.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy:
+    name: Déploiement ${{ inputs.version }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://${{ vars.DEPLOY_URL }}/
+    env:
+      # Lus par docker-compose.deploy.yml
+      DEPLOY_NAME: production
+      DEPLOY_HOST: ${{ vars.DEPLOY_URL }}
+      IMAGE_TAG: ${{ inputs.version }}
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Connecter Docker au serveur
+        uses: ./.github/actions/remote-docker
+        with:
+          ssh-host: ${{ secrets.SSH_HOST }}
+          ssh-user: ${{ secrets.SSH_USER }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Image en service avant ce déploiement (vide au tout premier déploiement)
+      - name: Noter la version actuellement en production
+        id: previous
+        run: echo "image=$(docker compose -f docker-compose.deploy.yml ps --format '{{.Image}}' app)" >> "$GITHUB_OUTPUT"
+
+      - name: Télécharger l'image et démarrer la version ${{ inputs.version }}
+        run: docker compose -f docker-compose.deploy.yml up -d --pull always --remove-orphans --wait
+
+      - name: Vérifier que l'application répond en HTTPS
+        run: curl --fail --silent --show-error --output /dev/null --retry 12 --retry-delay 5 --retry-all-errors "https://$DEPLOY_HOST/"
+
+      - name: Retour arrière vers ${{ steps.previous.outputs.image }}
+        if: failure() && steps.previous.outputs.image != ''
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.image }}
+        # IMAGE et IMAGE_TAG reconstitués depuis l'image notée (ghcr.io/…:1.1.0)
+        run: IMAGE="${PREVIOUS%:*}" IMAGE_TAG="${PREVIOUS##*:}" docker compose -f docker-compose.deploy.yml up -d --wait
+
+      - name: Supprimer les images devenues inutiles
+        if: always() && steps.previous.outcome == 'success'
+        run: docker image prune --force
