@@ -1,0 +1,85 @@
+# Déploiement automatique de chaque PR vers develop, sur sa propre URL :
+#   https://<branche>.<DEPLOY_URL>/
+# (ex. branche feat/login + DEPLOY_URL=recette.example.com
+#  → https://feat-login.recette.example.com/)
+#
+# Déclenchement : ouverture, réouverture ou nouveau commit d'une PR vers develop.
+#
+# Rien n'est relancé ni recompilé ici : le push du commit a déjà déclenché
+# ci.yml (Build → Tests → Image Docker), qui publie ghcr.io/<dépôt>:sha-<commit>.
+# Ce workflow attend que ce job « Image Docker » ait réussi, puis le serveur
+# télécharge cette image depuis le registry et la démarre derrière Traefik.
+# Si la CI échoue, rien n'est déployé.
+name: Deploy recette
+
+run-name: Déploiement de ${{ github.head_ref }} (PR #${{ github.event.pull_request.number }})
+
+on:
+  pull_request:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+  checks: read
+  packages: read
+
+jobs:
+  deploy:
+    name: Déploiement ${{ github.head_ref }}
+    # Pas de déploiement pour une PR depuis un fork : pas d'accès aux secrets.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    # Lien « View deployment » affiché dans la PR
+    environment:
+      name: recette
+      url: ${{ steps.app.outputs.url }}
+    env:
+      # Lu par docker-compose.deploy.yml (avec DEPLOY_NAME et DEPLOY_HOST, plus bas)
+      IMAGE_TAG: sha-${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Attendre que la CI de ce commit ait publié l'image
+        uses: lewagon/wait-on-check-action@v1.9.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          check-name: Image Docker
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          allowed-conclusions: success
+          # Le job « Image Docker » n'existe qu'une fois Build et Tests passés
+          checks-discovery-timeout: 900
+
+      - name: Récupérer le code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Nom de branche → sous-domaine valide (feat/Login_2 → feat-login-2)
+      - name: Calculer le sous-domaine de la branche
+        uses: rlespinasse/github-slug-action@v5.7.1
+
+      - name: Connecter Docker au serveur
+        uses: ./.github/actions/remote-docker
+        with:
+          ssh-host: ${{ secrets.SSH_HOST }}
+          ssh-user: ${{ secrets.SSH_USER }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Télécharger l'image et démarrer l'application
+        env:
+          DEPLOY_NAME: recette-${{ env.GITHUB_HEAD_REF_SLUG_URL }}
+          DEPLOY_HOST: ${{ env.GITHUB_HEAD_REF_SLUG_URL }}.${{ vars.DEPLOY_URL }}
+        run: docker compose -f docker-compose.deploy.yml up -d --pull always --remove-orphans --wait
+
+      - name: Supprimer les images devenues inutiles
+        run: docker image prune --force
+
+      # --retry : laisse le temps à Let's Encrypt de délivrer le certificat au 1er déploiement
+      - name: Vérifier que l'application répond en HTTPS
+        id: app
+        env:
+          URL: https://${{ env.GITHUB_HEAD_REF_SLUG_URL }}.${{ vars.DEPLOY_URL }}/
+        run: |
+          curl --fail --silent --show-error --output /dev/null --retry 12 --retry-delay 5 --retry-all-errors "$URL"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"

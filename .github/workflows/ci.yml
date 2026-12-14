@@ -1,7 +1,12 @@
-# CI du projet Vue : build puis tests (linters + tests unitaires).
+# CI du projet Vue : build, tests (linters + tests unitaires), puis image
+# Docker publiée sur le registry GitHub (ghcr.io). Un job ne démarre que si le
+# précédent a réussi : une image n'est publiée que si les tests passent.
 #
-# Déclenchement : push sur toute branche sauf main, develop et celles qui
-# commencent par "draft" (quelle que soit la casse).
+# Déclenchement :
+#   - push sur toute branche sauf main et develop → image
+#     ghcr.io/<dépôt>:sha-<commit>, déployée en recette par deploy-recette.yml ;
+#   - push d'un tag de version vX.Y.Z → image versionnée ghcr.io/<dépôt>:X.Y.Z
+#     (et X.Y, latest), puis déployée en production par deploy-production.yml.
 name: CI
 
 on:
@@ -9,14 +14,8 @@ on:
     branches-ignore:
       - main
       - develop
-      # Les filtres GitHub sont sensibles à la casse : chaque lettre est donc
-      # listée dans les deux casses. "**" inclut aussi les "/" (ex. Draft/feature).
-      - "[dD][rR][aA][fF][tT]**"
-
-# Un nouveau push sur la même branche annule le run précédent encore en cours.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: read
@@ -65,6 +64,7 @@ jobs:
       - name: Vérifier la présence de index.html
         run: test -f dist/index.html || { echo "::error::dist/index.html absent après le build"; exit 1; }
 
+      # Embarqué tel quel dans l'image Docker par le job image
       - name: Publier l'artefact
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -105,3 +105,71 @@ jobs:
 
       - name: Tests unitaires (Vitest)
         run: npm run test:unit -- --run
+
+  image:
+    name: Image Docker
+    needs: test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      # X.Y.Z sur un tag vX.Y.Z (lu par le job production)
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Exactement ce que le job build a compilé et que le job test a validé
+      - name: Récupérer l'artefact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: application
+          path: app/dist/
+
+      - name: Se connecter au registry GitHub
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags de l'image : sha-<commit> à chaque push, X.Y.Z / X.Y / latest sur un tag vX.Y.Z
+      - name: Calculer les tags de l'image
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Installer Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      # Stage deploy du Dockerfile : nginx + l'artefact (contexte nommé "dist")
+      - name: Construire et publier l'image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          target: deploy
+          build-contexts: dist=app/dist
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  production:
+    name: Production
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/deploy-production.yml
+    with:
+      version: ${{ needs.image.outputs.version }}
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: read
