@@ -70,6 +70,18 @@ La CI n'est pas relancée : le push du commit a déjà déclenché [`ci.yml`](.g
 L'application déployée est donc exactement l'image que la CI a construite après les tests : rien n'est construit
 sur le serveur. Le lien vers l'URL de la branche apparaît dans la PR (**View deployment**, environnement `recette`).
 
+### Coupure automatique
+
+Quand la PR est fermée, fusionnée ou non, le workflow
+[`.github/workflows/cleanup-recette.yml`](.github/workflows/cleanup-recette.yml) coupe sa recette :
+
+1. il arrête et supprime la stack `projet-cicd-recette-<branche>` du serveur, et uniquement celle-là ;
+2. il supprime du serveur l'image `sha-<commit>` qu'elle utilisait, sauf si une autre stack s'en sert encore ;
+3. il marque les déploiements GitHub de la branche comme inactifs : le lien **View deployment** disparaît de la PR.
+
+Si la branche n'a jamais été déployée, il n'y a rien à couper et le job réussit. Les images restent dans le registry
+ghcr.io. Rouvrir la PR la redéploie.
+
 ### Architecture sur le serveur
 
 Chaque branche, ainsi que la production, a sa propre stack sur le même serveur, derrière le Traefik **déjà en place**
