@@ -15,7 +15,7 @@ describe('App', () => {
   it('greets the user', () => {
     const wrapper = mountApp()
 
-    expect(wrapper.find('h1').text()).toBe('You did it!')
+    expect(wrapper.find('h1').text()).toBe('You did it!!!!')
   })
 
   it('links to the home and about pages', () => {

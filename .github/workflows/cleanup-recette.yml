@@ -1,0 +1,91 @@
+# Coupe automatiquement le déploiement de recette d'une branche quand sa PR
+# vers develop est fermée (fusionnée ou abandonnée) :
+#   - arrête et supprime la stack projet-cicd-recette-<branche> sur le serveur
+#     (et uniquement celle-là : le nom se déduit de la branche, comme dans
+#     deploy-recette.yml) ;
+#   - supprime du serveur l'image sha-<commit> qu'elle utilisait ;
+#   - marque les déploiements GitHub de la branche comme inactifs (le lien
+#     « View deployment » disparaît de la PR).
+# Si la branche n'a jamais été déployée, il n'y a rien à supprimer et le job
+# réussit quand même.
+name: Cleanup recette
+
+run-name: Coupure de la recette de ${{ github.head_ref }} (PR #${{ github.event.pull_request.number }})
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - develop
+
+permissions:
+  contents: read
+  packages: read
+  deployments: write
+
+jobs:
+  cleanup:
+    name: Coupure ${{ github.head_ref }}
+    # Même condition que le déploiement : une PR depuis un fork n'a jamais été
+    # déployée (et n'a pas accès aux secrets).
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # Pas de clé « environment » : elle créerait un nouveau déploiement.
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Même calcul que deploy-recette.yml (feat/Login_2 → feat-login-2)
+      - name: Calculer le nom de la branche déployée
+        uses: rlespinasse/github-slug-action@v5.7.1
+
+      - name: Connecter Docker au serveur
+        uses: ./.github/actions/remote-docker
+        with:
+          ssh-host: ${{ secrets.SSH_HOST }}
+          ssh-user: ${{ secrets.SSH_USER }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Arrêter et supprimer la stack de la branche
+        env:
+          # Lus par docker-compose.deploy.yml : seul DEPLOY_NAME (le nom du
+          # projet) compte pour « down », les deux autres doivent juste être
+          # renseignés.
+          DEPLOY_NAME: recette-${{ env.GITHUB_HEAD_REF_SLUG_URL }}
+          DEPLOY_HOST: coupure
+          IMAGE_TAG: coupure
+        run: |
+          # Image réellement en service (vide si la branche n'est pas déployée)
+          image=$(docker compose -f docker-compose.deploy.yml ps --all --format '{{.Image}}' app)
+          docker compose -f docker-compose.deploy.yml down --remove-orphans
+          if [ -n "$image" ]; then
+            # Retire seulement ce tag : si la même image sert encore ailleurs
+            # (autre stack), Docker refuse et on la laisse en place.
+            docker image rm "$image" || echo "::warning::Image $image conservée (encore utilisée)"
+          else
+            echo "Aucune stack $DEPLOY_NAME en service : rien à supprimer."
+          fi
+
+      # Les déploiements créés par deploy-recette.yml portent le nom de la
+      # branche, ou la ref de la PR, selon la façon dont GitHub les enregistre :
+      # on accepte les deux.
+      - name: Marquer les déploiements de la branche comme inactifs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.head_ref }}
+          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          # Nom de branche passé en --arg (jamais collé dans le filtre jq)
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/deployments?environment=recette&per_page=100" \
+            | jq -r --arg b "$BRANCH" --arg pr "$PR_REF" \
+                '.[] | select(.ref == $b or .ref == ("refs/heads/" + $b) or .ref == $pr) | .id')
+          for id in $ids; do
+            gh api --silent -X POST "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" -f state=inactive
+            echo "Déploiement $id marqué inactif"
+          done
+          [ -n "$ids" ] || echo "Aucun déploiement GitHub à désactiver pour $BRANCH."
